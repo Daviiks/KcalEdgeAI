@@ -7,6 +7,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  setDoc,
   updateDoc,
   writeBatch
 } from 'firebase/firestore';
@@ -69,6 +70,18 @@ function writeLocalList<T>(key: string, items: T[]): void {
   syncChannel?.postMessage({ key });
 }
 
+function normalizeName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+function fridgeDocIdForName(name: string): string {
+  const slug = normalizeName(name)
+    .replace(/[^a-z0-9\u0400-\u04ff]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return `item-${slug || 'unknown'}`;
+}
+
 export function subscribeToDiaryEntries(
   uid: string,
   syncRoomCode: string,
@@ -99,10 +112,21 @@ export function subscribeToDiaryEntries(
   return onSnapshot(
     q,
     (snapshot) => {
-      const items: DiaryEntry[] = snapshot.docs.map((d) => ({
-        ...(d.data() as Omit<DiaryEntry, 'id'>),
-        id: d.id
-      }));
+      const seenKeys = new Set<string>();
+      const items: DiaryEntry[] = [];
+      for (const d of snapshot.docs) {
+        const entry: DiaryEntry = {
+          ...(d.data() as Omit<DiaryEntry, 'id'>),
+          id: d.id
+        };
+        const dedupKey = `${normalizeName(entry.name)}|${entry.mealType}|${entry.grams}|${entry.calories}`;
+        if (seenKeys.has(dedupKey)) {
+          deleteDoc(d.ref).catch(() => {});
+          continue;
+        }
+        seenKeys.add(dedupKey);
+        items.push(entry);
+      }
       localStorage.setItem(LOCAL_DIARY_KEY, JSON.stringify(items));
       onUpdate(items, true);
     },
@@ -142,10 +166,21 @@ export function subscribeToFridgeItems(
   return onSnapshot(
     q,
     (snapshot) => {
-      const items: FridgeItem[] = snapshot.docs.map((d) => ({
-        ...(d.data() as Omit<FridgeItem, 'id'>),
-        id: d.id
-      }));
+      const seenNames = new Set<string>();
+      const items: FridgeItem[] = [];
+      for (const d of snapshot.docs) {
+        const item: FridgeItem = {
+          ...(d.data() as Omit<FridgeItem, 'id'>),
+          id: d.id
+        };
+        const normalized = normalizeName(item.name);
+        if (seenNames.has(normalized)) {
+          deleteDoc(d.ref).catch(() => {});
+          continue;
+        }
+        seenNames.add(normalized);
+        items.push(item);
+      }
       localStorage.setItem(LOCAL_FRIDGE_KEY, JSON.stringify(items));
       onUpdate(items, true);
     },
@@ -203,10 +238,14 @@ export async function addFridgeItemToStore(
   item: Omit<FridgeItem, 'id'>
 ): Promise<void> {
   const db = getFirestoreDb();
-  const localItems = readLocalList<FridgeItem>(LOCAL_FRIDGE_KEY);
+  const docId = fridgeDocIdForName(item.name);
+  const normalized = normalizeName(item.name);
+  const localItems = readLocalList<FridgeItem>(LOCAL_FRIDGE_KEY).filter(
+    (i) => normalizeName(i.name) !== normalized
+  );
   const optimistic: FridgeItem = {
     ...item,
-    id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    id: db ? docId : `local-${docId}`
   };
   writeLocalList(LOCAL_FRIDGE_KEY, [optimistic, ...localItems]);
 
@@ -214,7 +253,7 @@ export async function addFridgeItemToStore(
 
   try {
     const [root, ownerId, sub] = resolveCollectionPath(uid, syncRoomCode, 'fridgeItems');
-    await addDoc(collection(db, root, ownerId, sub), item);
+    await setDoc(doc(db, root, ownerId, sub, docId), item);
   } catch (err) {
     console.warn('[KcalEdge] Firestore fridge write fallback:', err);
   }
@@ -251,7 +290,7 @@ export async function updateFridgeItemInStore(
   );
   writeLocalList(LOCAL_FRIDGE_KEY, localItems);
 
-  if (!db || itemId.startsWith('local-') || itemId.startsWith('demo-')) return;
+  if (!db || itemId.startsWith('local-')) return;
 
   try {
     const [root, ownerId, sub] = resolveCollectionPath(uid, syncRoomCode, 'fridgeItems');
@@ -271,11 +310,11 @@ export async function seedDemoDayToStore(
 
   const localDiary: DiaryEntry[] = diarySeed.map((d, i) => ({
     ...d,
-    id: `demo-diary-${Date.now()}-${i}`
+    id: `demo-diary-${i}`
   }));
-  const localFridge: FridgeItem[] = fridgeSeed.map((f, i) => ({
+  const localFridge: FridgeItem[] = fridgeSeed.map((f) => ({
     ...f,
-    id: `demo-fridge-${Date.now()}-${i}`
+    id: fridgeDocIdForName(f.name)
   }));
 
   writeLocalList(LOCAL_DIARY_KEY, localDiary);
@@ -288,12 +327,12 @@ export async function seedDemoDayToStore(
     const [dRoot, dOwner, dSub] = resolveCollectionPath(uid, syncRoomCode, 'diaryEntries');
     const [fRoot, fOwner, fSub] = resolveCollectionPath(uid, syncRoomCode, 'fridgeItems');
 
-    for (const item of diarySeed) {
-      const ref = doc(collection(db, dRoot, dOwner, dSub));
+    diarySeed.forEach((item, idx) => {
+      const ref = doc(db, dRoot, dOwner, dSub, `demo-diary-${idx}`);
       batch.set(ref, item);
-    }
+    });
     for (const item of fridgeSeed) {
-      const ref = doc(collection(db, fRoot, fOwner, fSub));
+      const ref = doc(db, fRoot, fOwner, fSub, fridgeDocIdForName(item.name));
       batch.set(ref, item);
     }
     await batch.commit();

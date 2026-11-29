@@ -142,9 +142,10 @@ class FirestoreSyncRepository(private val context: Context) {
                     _isCloudSynced.value = false
                     return@addSnapshotListener
                 }
+                val seenKeys = mutableSetOf<String>()
                 val parsed = snapshot.documents.mapNotNull { doc ->
                     runCatching {
-                        DiaryEntry(
+                        val entry = DiaryEntry(
                             id = doc.id,
                             name = doc.getString("name") ?: return@runCatching null,
                             mealType = MealType.fromWire(doc.getString("mealType")),
@@ -157,6 +158,12 @@ class FirestoreSyncRepository(private val context: Context) {
                             latencyMs = doc.getLong("latencyMs") ?: 0L,
                             createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
                         )
+                        val dedupKey = "${normalizeName(entry.name)}|${entry.mealType.wireValue}|${entry.grams}|${entry.calories}"
+                        if (!seenKeys.add(dedupKey)) {
+                            doc.reference.delete()
+                            return@runCatching null
+                        }
+                        entry
                     }.getOrNull()
                 }
                 _diaryEntries.value = parsed
@@ -171,9 +178,10 @@ class FirestoreSyncRepository(private val context: Context) {
             .limit(FIRESTORE_SAFE_LIMIT)
             .addSnapshotListener { snapshot, error ->
                 if (error != null || snapshot == null) return@addSnapshotListener
+                val seenNames = mutableSetOf<String>()
                 val parsed = snapshot.documents.mapNotNull { doc ->
                     runCatching {
-                        FridgeItem(
+                        val item = FridgeItem(
                             id = doc.id,
                             name = doc.getString("name") ?: return@runCatching null,
                             category = doc.getString("category") ?: "Produce",
@@ -182,6 +190,12 @@ class FirestoreSyncRepository(private val context: Context) {
                             source = ExecutionSource.fromWire(doc.getString("source")),
                             createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
                         )
+                        val normalized = normalizeName(item.name)
+                        if (!seenNames.add(normalized)) {
+                            doc.reference.delete()
+                            return@runCatching null
+                        }
+                        item
                     }.getOrNull()
                 }
                 _fridgeItems.value = parsed
@@ -209,7 +223,7 @@ class FirestoreSyncRepository(private val context: Context) {
         _diaryEntries.value = updated
         saveLocalDiary(updated)
 
-        if (!isFirebaseLiveConfigured || entryId.startsWith("local-") || entryId.startsWith("demo-")) return
+        if (!isFirebaseLiveConfigured || entryId.startsWith("local-")) return
 
         runCatching {
             val (root, owner) = activePath()
@@ -219,7 +233,11 @@ class FirestoreSyncRepository(private val context: Context) {
     }
 
     suspend fun addFridgeItem(item: FridgeItem) {
-        val updated = (listOf(item) + _fridgeItems.value).take(FIRESTORE_SAFE_LIMIT.toInt())
+        val docId = fridgeDocIdForName(item.name)
+        val normalized = normalizeName(item.name)
+        val resolvedItem = item.copy(id = if (isFirebaseLiveConfigured) docId else "local-$docId")
+        val filtered = _fridgeItems.value.filterNot { normalizeName(it.name) == normalized }
+        val updated = (listOf(resolvedItem) + filtered).take(FIRESTORE_SAFE_LIMIT.toInt())
         _fridgeItems.value = updated
         saveLocalFridge(updated)
 
@@ -228,7 +246,7 @@ class FirestoreSyncRepository(private val context: Context) {
         runCatching {
             val (root, owner) = activePath()
             Firebase.firestore.collection(root).document(owner).collection("fridgeItems")
-                .add(fridgeToMap(item)).await()
+                .document(docId).set(fridgeToMap(resolvedItem)).await()
         }
     }
 
@@ -237,7 +255,7 @@ class FirestoreSyncRepository(private val context: Context) {
         _fridgeItems.value = updated
         saveLocalFridge(updated)
 
-        if (!isFirebaseLiveConfigured || itemId.startsWith("local-") || itemId.startsWith("f-")) return
+        if (!isFirebaseLiveConfigured || itemId.startsWith("local-")) return
 
         runCatching {
             val (root, owner) = activePath()
@@ -254,7 +272,7 @@ class FirestoreSyncRepository(private val context: Context) {
         _fridgeItems.value = updated
         saveLocalFridge(updated)
 
-        if (!isFirebaseLiveConfigured || itemId.startsWith("local-") || itemId.startsWith("f-")) return
+        if (!isFirebaseLiveConfigured || itemId.startsWith("local-")) return
 
         runCatching {
             val (root, owner) = activePath()
@@ -338,10 +356,16 @@ class FirestoreSyncRepository(private val context: Context) {
     }
 
     suspend fun seedDemoDay(diarySeed: List<DiaryEntry>, fridgeSeed: List<FridgeItem>) {
-        _diaryEntries.value = diarySeed
-        _fridgeItems.value = fridgeSeed
-        saveLocalDiary(diarySeed)
-        saveLocalFridge(fridgeSeed)
+        val resolvedDiary = diarySeed.mapIndexed { idx, entry ->
+            entry.copy(id = "demo-diary-$idx")
+        }
+        val resolvedFridge = fridgeSeed.map { item ->
+            item.copy(id = fridgeDocIdForName(item.name))
+        }
+        _diaryEntries.value = resolvedDiary
+        _fridgeItems.value = resolvedFridge
+        saveLocalDiary(resolvedDiary)
+        saveLocalFridge(resolvedFridge)
 
         if (!isFirebaseLiveConfigured) return
 
@@ -349,16 +373,26 @@ class FirestoreSyncRepository(private val context: Context) {
             val db = Firebase.firestore
             val (root, owner) = activePath()
             val batch = db.batch()
-            diarySeed.forEach { entry ->
-                val ref = db.collection(root).document(owner).collection("diaryEntries").document()
+            resolvedDiary.forEach { entry ->
+                val ref = db.collection(root).document(owner).collection("diaryEntries").document(entry.id)
                 batch.set(ref, entryToMap(entry))
             }
-            fridgeSeed.forEach { item ->
-                val ref = db.collection(root).document(owner).collection("fridgeItems").document()
+            resolvedFridge.forEach { item ->
+                val ref = db.collection(root).document(owner).collection("fridgeItems").document(item.id)
                 batch.set(ref, fridgeToMap(item))
             }
             batch.commit().await()
         }
+    }
+
+    private fun normalizeName(name: String): String = name.trim().lowercase()
+
+    private fun fridgeDocIdForName(name: String): String {
+        val slug = normalizeName(name)
+            .replace(Regex("[^a-z0-9\\u0400-\\u04ff]+"), "-")
+            .replace(Regex("^-+|-+$"), "")
+            .take(48)
+        return "item-${slug.ifEmpty { "unknown" }}"
     }
 
     private fun activePath(): Pair<String, String> {
