@@ -1,0 +1,33 @@
+# Internal hackathon planning notes (kept local)
+HACKATHON_PLAN.md
+
+# Secrets & local Firebase configs (never commit live credentials)
+.env
+.env.local
+.env.*.local
+**/google-services.json
+!**/google-services.example.json
+**/service-account*.json
+*.keystore
+*.jks
+
+# Web dependencies & build output
+node_modules/
+web-app/dist/
+web-app/.firebase/
+.firebase/
+
+# Android / Gradle build files
+.gradle/
+build/
+**/build/
+local.properties
+captures/
+.cxx/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
