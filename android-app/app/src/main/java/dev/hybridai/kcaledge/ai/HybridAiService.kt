@@ -28,6 +28,7 @@ import dev.hybridai.kcaledge.data.LocalFoodCatalog
 import dev.hybridai.kcaledge.data.MealType
 import dev.hybridai.kcaledge.data.ParsedFoodItem
 import dev.hybridai.kcaledge.data.RecipeSuggestion
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.max
@@ -41,13 +42,17 @@ class HybridAiService(
     private val syncRepository: FirestoreSyncRepository
 ) {
 
-    fun inspectDeviceCapabilities(remoteConfigSynced: Boolean): DeviceAiStatus {
-        val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
-        val app = context.applicationContext as? KcalEdgeApp
-        val aiCorePackageInstalled = runCatching {
+    private val isAiCoreInstalled: Boolean by lazy {
+        runCatching {
             context.packageManager.getPackageInfo("com.google.android.aicore", 0)
             true
         }.getOrDefault(false)
+    }
+
+    fun inspectDeviceCapabilities(remoteConfigSynced: Boolean): DeviceAiStatus {
+        val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        val app = context.applicationContext as? KcalEdgeApp
+        val aiCorePackageInstalled = isAiCoreInstalled
 
         val liveFb = syncRepository.isFirebaseLiveConfigured
         val summary = when {
@@ -90,16 +95,28 @@ class HybridAiService(
     private fun buildModel(
         modelName: String,
         mode: InferenceMode,
-        systemInstructionText: String
+        systemInstructionText: String,
+        includeOnDeviceConfig: Boolean
     ): GenerativeModel {
-        return Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-            },
-            systemInstruction = content { text(systemInstructionText) },
-            onDeviceConfig = OnDeviceConfig(mode = mode)
-        )
+        val ai = Firebase.ai(backend = GenerativeBackend.googleAI())
+        val config = generationConfig {
+            responseMimeType = "application/json"
+        }
+        val sys = content { text(systemInstructionText) }
+        return if (includeOnDeviceConfig) {
+            ai.generativeModel(
+                modelName = modelName,
+                generationConfig = config,
+                systemInstruction = sys,
+                onDeviceConfig = OnDeviceConfig(mode = mode)
+            )
+        } else {
+            ai.generativeModel(
+                modelName = modelName,
+                generationConfig = config,
+                systemInstruction = sys
+            )
+        }
     }
 
     private fun cleanJson(raw: String): String {
@@ -108,6 +125,13 @@ class HybridAiService(
         val fenced = fenceRegex.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
         val body = fenced ?: trimmed
         val firstObj = body.indexOf('{')
+        val firstArr = body.indexOf('[')
+        if (firstArr != -1 && (firstObj == -1 || firstArr < firstObj)) {
+            val lastArr = body.lastIndexOf(']')
+            if (lastArr > firstArr) {
+                return body.substring(firstArr, lastArr + 1)
+            }
+        }
         val lastObj = body.lastIndexOf('}')
         return if (firstObj != -1 && lastObj > firstObj) {
             body.substring(firstObj, lastObj + 1)
@@ -116,11 +140,21 @@ class HybridAiService(
         }
     }
 
+    private fun parseToJsonObject(raw: String, defaultArrayKey: String): JSONObject {
+        val cleaned = cleanJson(raw).trim()
+        return if (cleaned.startsWith("[")) {
+            JSONObject().put(defaultArrayKey, JSONArray(cleaned))
+        } else {
+            JSONObject(cleaned)
+        }
+    }
+
     private suspend fun <T> executeHybridJson(
         prompt: String,
         systemInstruction: String,
         modeSetting: InferenceModeSetting,
         simulateOffline: Boolean,
+        defaultArrayKey: String = "items",
         bitmap: Bitmap? = null,
         parser: (JSONObject) -> T,
         fallback: () -> T
@@ -129,8 +163,30 @@ class HybridAiService(
         val online = isNetworkAvailable(simulateOffline)
         var lastFirebaseError: String? = null
 
-        if (syncRepository.isFirebaseLiveConfigured && (online || modeSetting != InferenceModeSetting.PREFER_IN_CLOUD)) {
-            val effectiveMode = if (bitmap != null) {
+        val strictEdgeNoAiCore = !isAiCoreInstalled &&
+            (modeSetting == InferenceModeSetting.ONLY_ON_DEVICE ||
+                (!online && modeSetting == InferenceModeSetting.PREFER_ON_DEVICE))
+        if (strictEdgeNoAiCore) {
+            val latency = max(6L, System.currentTimeMillis() - startMs)
+            val reason = if (!online) {
+                "Offline Edge Catalog Fallback ($latency ms, 0 network bytes)"
+            } else {
+                "Edge Only Catalog Fallback (AICore not installed on device, $latency ms)"
+            }
+            return HybridResult(
+                data = fallback(),
+                source = ExecutionSource.LOCAL_CATALOG_EDGE,
+                latencyMs = latency,
+                tokensSavedEstimate = 95,
+                detail = reason
+            )
+        }
+
+        val canCallFirebase = syncRepository.isFirebaseLiveConfigured &&
+            (online || (isAiCoreInstalled && modeSetting != InferenceModeSetting.PREFER_IN_CLOUD))
+        if (canCallFirebase) {
+            val includeOnDeviceConfig = isAiCoreInstalled && bitmap == null && modeSetting != InferenceModeSetting.PREFER_IN_CLOUD
+            val effectiveMode = if (!includeOnDeviceConfig) {
                 InferenceMode.PREFER_IN_CLOUD
             } else {
                 mapMode(modeSetting, online)
@@ -138,7 +194,7 @@ class HybridAiService(
             val candidateModels = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
             for (cloudModel in candidateModels) {
                 val attempt = runCatching {
-                    val model = buildModel(cloudModel, effectiveMode, systemInstruction)
+                    val model = buildModel(cloudModel, effectiveMode, systemInstruction, includeOnDeviceConfig)
                     val response = if (bitmap != null) {
                         model.generateContent(
                             content {
@@ -152,7 +208,7 @@ class HybridAiService(
 
                     val latency = max(12L, System.currentTimeMillis() - startMs)
                     val rawText = response.text ?: "{}"
-                    val json = JSONObject(cleanJson(rawText))
+                    val json = parseToJsonObject(rawText, defaultArrayKey)
                     val parsed = parser(json)
 
                     val isOnDevice = response.inferenceSource == InferenceSource.ON_DEVICE
@@ -221,15 +277,20 @@ class HybridAiService(
             systemInstruction = "You are KcalEdge AI, a clinical nutrition parser. Always reply with strict JSON.",
             modeSetting = mode,
             simulateOffline = simulateOffline,
+            defaultArrayKey = "items",
             parser = { json ->
-                val arr = json.optJSONArray("items") ?: return@executeHybridJson emptyList()
-                buildList(arr.length()) {
+                val arr = json.optJSONArray("items")
+                    ?: json.optJSONArray("foods")
+                    ?: if (json.has("name")) JSONArray().put(json) else null
+                val result = if (arr == null) emptyList() else buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val itemName = obj.optString("name", "").trim()
+                        if (itemName.isEmpty()) continue
                         add(
                             ParsedFoodItem(
                                 id = "parsed-${System.currentTimeMillis()}-$i",
-                                name = obj.optString("name", "Food Item"),
+                                name = itemName,
                                 grams = obj.optInt("grams", 100).coerceAtLeast(1),
                                 calories = obj.optInt("calories", 0).coerceAtLeast(0),
                                 protein = (obj.optDouble("protein", 0.0) * 10.0).roundToInt() / 10.0,
@@ -241,6 +302,8 @@ class HybridAiService(
                         )
                     }
                 }
+                if (result.isEmpty()) throw IllegalStateException("Empty meal items in response")
+                result
             },
             fallback = {
                 val matched = catalog.parseTextLocally(mealText, mealType)
@@ -278,12 +341,18 @@ class HybridAiService(
             systemInstruction = "You are a multimodal nutrition vision model. Return strict JSON.",
             modeSetting = InferenceModeSetting.PREFER_IN_CLOUD,
             simulateOffline = simulateOffline,
+            defaultArrayKey = "items",
             bitmap = bitmap,
             parser = { json ->
-                val arr = json.optJSONArray("items") ?: return@executeHybridJson emptyList()
-                buildList(arr.length()) {
+                val arr = json.optJSONArray("items")
+                    ?: json.optJSONArray("foods")
+                    ?: json.optJSONArray("dishes")
+                    ?: if (json.has("name")) JSONArray().put(json) else null
+                val built = if (arr == null) emptyList() else buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name", "").trim()
+                        if (name.isEmpty()) continue
                         val p = (obj.optDouble("protein", 0.0) * 10.0).roundToInt() / 10.0
                         val f = (obj.optDouble("fat", 0.0) * 10.0).roundToInt() / 10.0
                         val c = (obj.optDouble("carbs", 0.0) * 10.0).roundToInt() / 10.0
@@ -297,7 +366,7 @@ class HybridAiService(
                         add(
                             ParsedFoodItem(
                                 id = "vision-meal-${System.currentTimeMillis()}-$i",
-                                name = obj.optString("name", "Meal Dish"),
+                                name = name,
                                 grams = obj.optInt("grams", 200).coerceAtLeast(10),
                                 calories = kcal,
                                 protein = p,
@@ -309,6 +378,8 @@ class HybridAiService(
                         )
                     }
                 }
+                if (built.isEmpty()) throw IllegalStateException("Empty meal vision items")
+                built
             },
             fallback = { emptyList() }
         )
@@ -328,17 +399,22 @@ class HybridAiService(
             systemInstruction = "You are a smart fridge vision parser. Return strict JSON.",
             modeSetting = InferenceModeSetting.PREFER_IN_CLOUD,
             simulateOffline = simulateOffline,
+            defaultArrayKey = "items",
             bitmap = bitmap,
             parser = { json ->
-                val arr = json.optJSONArray("items") ?: return@executeHybridJson emptyList()
+                val arr = json.optJSONArray("items")
+                    ?: json.optJSONArray("ingredients")
+                    ?: if (json.has("name")) JSONArray().put(json) else null
                 val now = System.currentTimeMillis()
-                buildList(arr.length()) {
+                val built = if (arr == null) emptyList() else buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name", "").trim()
+                        if (name.isEmpty()) continue
                         add(
                             FridgeItem(
                                 id = "vision-fridge-$now-$i",
-                                name = obj.optString("name", "Fresh Ingredient"),
+                                name = name,
                                 category = obj.optString("category", "Produce"),
                                 grams = obj.optInt("grams", 250),
                                 estimatedDaysLeft = obj.optInt("estimatedDaysLeft", 4),
@@ -348,6 +424,8 @@ class HybridAiService(
                         )
                     }
                 }
+                if (built.isEmpty()) throw IllegalStateException("Empty fridge vision items")
+                built
             },
             fallback = { emptyList() }
         )
@@ -400,11 +478,15 @@ class HybridAiService(
             systemInstruction = "You are KcalEdge On-Device Chef. Return strict JSON.",
             modeSetting = mode,
             simulateOffline = simulateOffline,
+            defaultArrayKey = "recipes",
             parser = { json ->
-                val arr = json.optJSONArray("recipes") ?: return@executeHybridJson emptyList()
-                buildList(arr.length()) {
+                val arr = json.optJSONArray("recipes")
+                    ?: json.optJSONArray("items")
+                    ?: json.optJSONArray("meals")
+                    ?: if (json.has("title")) JSONArray().put(json) else null
+                val built = if (arr == null) emptyList() else buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
+                        val o = arr.optJSONObject(i) ?: continue
                         val title = o.optString("title", "Macro Power Bowl").trim()
                         val usedArr = o.optJSONArray("ingredientsUsed")
                         val stepsArr = o.optJSONArray("steps")
@@ -487,6 +569,8 @@ class HybridAiService(
                         )
                     }
                 }
+                if (built.isEmpty()) throw IllegalStateException("Empty recipes in response")
+                built
             },
             fallback = {
                 val topProtein = fridgeItems.firstOrNull { it.category.contains("Protein", true) }?.name ?: "Atlantic Salmon Fillet"
